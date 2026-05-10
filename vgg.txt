@@ -1,0 +1,139 @@
+from flask import Flask, render_template, request, jsonify, session
+import sqlite3, numpy as np, os, hashlib, traceback
+from PIL import Image
+
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+
+app = Flask(__name__)
+app.secret_key = "blood_secret_key"
+
+# -------------------------------
+# CONFIG
+# -------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "users.db")
+MODEL_PATH = os.path.join(BASE_DIR, "models", "vgg_model.h5")
+
+# ⚠️ MUST MATCH TRAINING ORDER
+CLASS_NAMES = ["basophil", "erythroblast", "monocyte", "myeloblast", "seg_neutrophil"]
+
+IMG_SIZE = 224
+
+# -------------------------------
+# MODEL
+# -------------------------------
+model = None
+
+def get_model():
+    global model
+    if model is None:
+        from tensorflow import keras
+        model = keras.models.load_model(MODEL_PATH)
+        print("✅ Model loaded")
+    return model
+
+# Load once
+get_model()
+
+# -------------------------------
+# ROUTES
+# -------------------------------
+@app.route("/")
+def home():
+    return render_template("index.html", user=session.get("user"))
+
+@app.route("/about")
+def about():
+    return render_template("about.html", user=session.get("user"))
+
+@app.route("/predict")
+def predict_page():
+    return render_template("predict.html", user=session.get("user"))
+
+@app.route("/methodology")
+def methodology():
+    return render_template("methodology.html", user=session.get("user"))
+
+# -------------------------------
+# LOGIN
+# -------------------------------
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method == "POST":
+        data = request.get_json()
+        email = data.get("email")
+        password = hashlib.sha256(data.get("password").encode()).hexdigest()
+
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("SELECT id, username FROM users WHERE email=? AND password=?", (email, password))
+        user = c.fetchone()
+        conn.close()
+
+        if user:
+            session["user"] = {"id": user[0], "username": user[1]}
+            return jsonify({"success": True})
+
+        return jsonify({"success": False})
+
+    return render_template("login.html")
+
+# -------------------------------
+# 🔥 FIXED PREDICT API
+# -------------------------------
+@app.route("/api/predict", methods=["POST"])
+def api_predict():
+
+    if not session.get("user"):
+        return jsonify({"success": False, "message": "Login required"}), 401
+
+    try:
+        file = request.files["file"]
+
+        # -------------------------------
+        # IMAGE PROCESSING (MATCH TRAINING)
+        # -------------------------------
+        img = Image.open(file).convert("RGB")
+        img = img.resize((IMG_SIZE, IMG_SIZE))
+
+        img_arr = np.array(img).astype("float32") / 255.0
+        img_arr = np.expand_dims(img_arr, axis=0)
+
+        # -------------------------------
+        # PREDICTION
+        # -------------------------------
+        model = get_model()
+        preds = model.predict(img_arr, verbose=0)[0]
+
+        print("Raw predictions:", preds)
+
+        # Top-2 predictions
+        top2 = preds.argsort()[-2:][::-1]
+
+        label = CLASS_NAMES[top2[0]]
+        confidence = float(preds[top2[0]]) * 100
+        second_label = CLASS_NAMES[top2[1]]
+        second_conf = float(preds[top2[1]]) * 100
+
+        # 🔥 Confidence Control (avoid fake 100%)
+        if confidence < 60:
+            label = "Uncertain"
+
+        return jsonify({
+            "success": True,
+            "label": label,
+            "confidence": round(confidence, 2),
+            "second_guess": second_label,
+            "second_confidence": round(second_conf, 2)
+        })
+
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+# -------------------------------
+# MAIN
+# -------------------------------
+if __name__ == "__main__":
+    app.run(debug=True, use_reloader=False)

@@ -1,0 +1,479 @@
+from flask import Flask, render_template, request, jsonify, session, redirect
+import sqlite3, numpy as np, os, hashlib, traceback
+from PIL import Image
+
+# 🔇 reduce TF logs
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+
+app = Flask(__name__)
+app.secret_key = "blood_secret_key"
+
+# -------------------------------
+# CONFIG
+# -------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+DB_PATH = os.path.join(BASE_DIR, "users.db")
+MODEL_PATH = os.path.join(BASE_DIR, "models", "cnn_model (1).h5")
+
+CLASS_NAMES = ["basophil", "erythroblast", "monocyte", "myeloblast", "seg_neutrophil"]
+IMG_SIZE = 224   # ⚠️ change if your training size was different
+
+# -------------------------------
+# DATABASE
+# -------------------------------
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT,
+            email TEXT UNIQUE,
+            password TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def hash_password(p):
+    return hashlib.sha256(p.encode()).hexdigest()
+
+# -------------------------------
+# MODEL (SAFE LOAD)
+# -------------------------------
+model = None
+
+def get_model():
+    global model
+
+    if model is None:
+        try:
+            from tensorflow import keras
+
+            print("\n🔍 MODEL PATH:", MODEL_PATH)
+
+            if not os.path.exists(MODEL_PATH):
+                raise FileNotFoundError("Model file not found")
+
+            print("🔄 Loading model...")
+            model = keras.models.load_model(MODEL_PATH)
+            print("✅ Model loaded")
+
+        except Exception as e:
+            print("🔥 MODEL ERROR:", e)
+            raise e
+
+    return model
+
+# -------------------------------
+# ROUTES
+# -------------------------------
+@app.route("/")
+def home():
+    return render_template("index.html", user=session.get("user"))
+
+@app.route("/about")
+def about():
+    return render_template("about.html", user=session.get("user"))
+
+@app.route("/methodology")
+def methodology():
+    return render_template("methodology.html", user=session.get("user"))
+
+@app.route("/predict")
+def predict_page():
+    return render_template("predict.html", user=session.get("user"))
+
+# -------------------------------
+# AUTH
+# -------------------------------
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method == "POST":
+        data = request.get_json()
+
+        email = data.get("email")
+        password = hash_password(data.get("password"))
+
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute("SELECT id, username FROM users WHERE email=? AND password=?", (email, password))
+        user = c.fetchone()
+        conn.close()
+
+        if user:
+            session["user"] = {"id": user[0], "username": user[1]}
+            return jsonify({"success": True})
+
+        return jsonify({"success": False, "message": "Invalid credentials"})
+
+    return render_template("login.html", user=session.get("user"))
+
+@app.route("/register", methods=["GET","POST"])
+def register():
+    if request.method == "POST":
+        data = request.get_json()
+
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            c.execute(
+                "INSERT INTO users (username,email,password) VALUES (?,?,?)",
+                (data["username"], data["email"], hash_password(data["password"]))
+            )
+            conn.commit()
+            conn.close()
+
+            return jsonify({"success": True})
+
+        except:
+            return jsonify({"success": False, "message": "Email already exists"})
+
+    return render_template("register.html", user=session.get("user"))
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/")
+
+# -------------------------------
+# 🔥 PREDICTION API
+# -------------------------------
+@app.route("/api/predict", methods=["POST"])
+def api_predict():
+    print("\n==== /api/predict called ====")
+
+    # 🔐 login check
+    if not session.get("user"):
+        return jsonify({"success": False, "message": "Login required"})
+
+    try:
+        # file check
+        if "file" not in request.files:
+            return jsonify({"success": False, "message": "No file uploaded"})
+
+        file = request.files["file"]
+
+        if file.filename == "":
+            return jsonify({"success": False, "message": "Empty file"})
+
+        print("📂 File:", file.filename)
+
+        # load image
+        try:
+            img = Image.open(file).convert("RGB")
+        except:
+            return jsonify({"success": False, "message": "Invalid image"})
+
+        # preprocess
+        img = img.resize((IMG_SIZE, IMG_SIZE))
+        img_arr = np.array(img) / 255.0
+        img_arr = np.expand_dims(img_arr, axis=0)
+
+        print("🧠 Shape:", img_arr.shape)
+
+        # model
+        model = get_model()
+
+        # predict
+        preds = model.predict(img_arr)
+
+        if preds is None:
+            raise Exception("Empty prediction")
+
+        preds = preds[0]
+        print("📊 Predictions:", preds)
+
+        idx = int(np.argmax(preds))
+
+        if idx >= len(CLASS_NAMES):
+            raise Exception("Class mismatch")
+
+        label = CLASS_NAMES[idx]
+        confidence = float(preds[idx]) * 100
+
+        return jsonify({
+            "success": True,
+            "label": label,
+            "confidence": round(confidence, 2)
+        })
+
+    except Exception as e:
+        print("🔥 ERROR:", e)
+        traceback.print_exc()
+
+        return jsonify({
+            "success": False,
+            "message": str(e)
+        })
+
+# -------------------------------
+# MAIN
+# -------------------------------
+if __name__ == "__main__":
+    init_db()
+
+    # 🔥 CRITICAL FIX (stops restart crash)
+    app.run(debug=True, use_reloader=False)
+
+
+
+    -----------------------------------------
+    {% extends "base.html" %}
+{% block title %}Predict — BloodAI{% endblock %}
+
+{% block content %}
+
+<style>
+
+/* 🔴 HERO */
+.hero {
+  padding:4rem 0;
+  background:linear-gradient(to right,#8b0000,#c0392b);
+  color:white;
+  text-align:center;
+  border-radius:0 0 25px 25px;
+}
+
+/* 🔥 CARD */
+.card {
+  border-radius:15px;
+  border:none;
+  transition:0.3s ease;
+}
+
+.card:hover {
+  transform:translateY(-6px);
+  box-shadow:0 15px 30px rgba(0,0,0,0.2);
+}
+
+/* 📦 UPLOAD BOX */
+#dropZone {
+  border:2px dashed #c0392b;
+  border-radius:12px;
+  padding:30px;
+  text-align:center;
+  cursor:pointer;
+  transition:0.3s;
+}
+
+#dropZone:hover {
+  background:rgba(192,57,43,0.05);
+  transform:scale(1.02);
+}
+
+/* 🖼 PREVIEW */
+#preview {
+  border-radius:10px;
+  transition:0.3s;
+}
+
+#preview:hover {
+  transform:scale(1.05);
+}
+
+/* 🔘 BUTTON */
+.btn-danger {
+  border-radius:25px;
+  font-weight:500;
+}
+
+.btn-danger:hover {
+  transform:scale(1.05);
+  box-shadow:0 8px 20px rgba(192,57,43,0.3);
+}
+
+/* 📊 RESULT */
+#resultCard {
+  border-left:5px solid #c0392b;
+}
+
+#resultLabel {
+  font-size:22px;
+  font-weight:bold;
+  color:#c0392b;
+}
+
+#resultConf {
+  font-size:18px;
+  color:#555;
+}
+
+/* 🎬 ANIMATION */
+.fade-in {
+  animation:fadeIn 0.6s ease-in;
+}
+
+@keyframes fadeIn {
+  from {opacity:0; transform:translateY(20px);}
+  to {opacity:1; transform:translateY(0);}
+}
+
+</style>
+
+<!-- 🔴 HERO -->
+<section class="hero">
+  <div class="container">
+    <h1>Blood Cell <em>Prediction</em></h1>
+    <p>Upload a blood cell image and detect abnormalities using AI</p>
+  </div>
+</section>
+
+<!-- 🔬 MAIN -->
+<section class="py-5 bg-light">
+<div class="container">
+
+{% if not user %}
+<div class="text-center">
+  <h3>🔒 Login Required</h3>
+  <p>Please login to use prediction</p>
+  <a href="/login" class="btn btn-danger">Login</a>
+</div>
+{% else %}
+
+<div class="row g-4 justify-content-center">
+
+<!-- Upload -->
+<div class="col-lg-6">
+<div class="card p-4 shadow fade-in">
+
+<h5><i class="bi bi-upload text-danger"></i> Upload Image</h5>
+
+<div id="dropZone" class="mt-3">
+  <input type="file" id="fileInput" accept="image/*" hidden>
+
+  <p><b>Drag & Drop</b> or Click to Upload</p>
+
+  <button class="btn btn-outline-danger"
+    onclick="event.stopPropagation(); document.getElementById('fileInput').click();">
+    Browse
+  </button>
+</div>
+
+<img id="preview" class="img-fluid mt-3" style="display:none;"/>
+
+<button class="btn btn-danger w-100 mt-3" onclick="predict()" id="predictBtn" style="display:none;">
+  Predict
+</button>
+
+</div>
+</div>
+
+<!-- Result -->
+<div class="col-lg-5">
+
+<div id="resultCard" class="card p-4 shadow fade-in" style="display:none;">
+
+  <h4 id="resultLabel" class="text-center mb-2"></h4>
+  <h5 id="resultConf" class="text-center mb-4"></h5>
+
+</div>
+
+<div id="loading" class="text-center" style="display:none;">
+  <div class="spinner-border text-danger"></div>
+  <p>Processing...</p>
+</div>
+
+</div>
+
+</div>
+{% endif %}
+
+</div>
+</section>
+
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+
+// Elements
+const dropZone = document.getElementById("dropZone");
+const fileInput = document.getElementById("fileInput");
+const preview = document.getElementById("preview");
+const predictBtn = document.getElementById("predictBtn");
+
+// Click upload
+dropZone.addEventListener("click", () => fileInput.click());
+
+// File select
+fileInput.addEventListener("change", () => {
+  const file = fileInput.files[0];
+  if (file) loadImage(file);
+});
+
+// Drag drop
+dropZone.addEventListener("dragover", e => e.preventDefault());
+
+dropZone.addEventListener("drop", e => {
+  e.preventDefault();
+  const file = e.dataTransfer.files[0];
+  if (file) {
+    fileInput.files = e.dataTransfer.files;
+    loadImage(file);
+  }
+});
+
+// Load image
+function loadImage(file){
+  if (!file.type.startsWith("image/")) {
+    alert("Please upload an image file");
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = e => {
+    preview.src = e.target.result;
+    preview.style.display = "block";
+    predictBtn.style.display = "block";
+  };
+  reader.readAsDataURL(file);
+}
+
+// Predict
+async function predict(){
+
+  const file = fileInput.files[0];
+
+  if (!file) {
+    alert("Upload image first");
+    return;
+  }
+
+  const formData = new FormData();
+  formData.append("file", file);
+
+  document.getElementById("loading").style.display = "block";
+  document.getElementById("resultCard").style.display = "none";
+
+  try {
+
+    const res = await fetch("/api/predict", {
+      method: "POST",
+      body: formData
+    });
+
+    const data = await res.json();
+
+    document.getElementById("loading").style.display = "none";
+
+    if (data.success) {
+
+      document.getElementById("resultCard").style.display = "block";
+
+      document.getElementById("resultLabel").innerText = "Result: " + data.label;
+      document.getElementById("resultConf").innerText = "Confidence: " + data.confidence + "%";
+
+    } else {
+      alert(data.message);
+    }
+
+  } catch (err) {
+    document.getElementById("loading").style.display = "none";
+    alert("Prediction failed. Check backend.");
+  }
+}
+
+</script>
+{% endblock %}
